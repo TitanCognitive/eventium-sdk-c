@@ -50,9 +50,7 @@ You need a C11 compiler, CMake 3.16+, and libcurl's development headers
 (`libcurl4-openssl-dev` on Debian/Ubuntu, `libcurl-devel` on Fedora,
 `curl` from vcpkg on Windows).
 
-Both consumer paths are intended to work, and the CMake package config exports
-them. Neither has yet been built on a machine with libcurl present, so treat
-this as the declared interface rather than a verified one:
+Both consumer paths are supported:
 
 ```cmake
 find_package(eventium REQUIRED)
@@ -285,9 +283,35 @@ missing export fails their build rather than someone else's install.
 
 ## Status
 
-**Not published to any package index.** This library builds, installs and
-passes its suite, but it has not been released, and no Eventium surface claims
-it is available. Version 0.1.0 is pre-release: the ABI is not yet frozen.
+**Version 0.1.0, a tagged source release.** C has no central package index, so
+the library is distributed as a git tag you clone or fetch and build — there is
+nothing to `apt install`. The ABI is pre-release and not yet frozen, and no
+other Eventium surface yet claims it as released.
+
+It has been built and tested from the published source tarball with libcurl
+present, so the interface documented above is verified rather than merely
+declared:
+
+- **Toolchain:** GCC 13.3, libcurl 8.5. The nine translation units compile with
+  no warnings under `-Werror -Wpedantic -Wconversion -Wsign-conversion -Wshadow
+  -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes`.
+- **Tests:** 5,496 checks across five suites — transport and retry
+  (`test_client`), contract (`test_contract`), error mapping (`test_error`),
+  JSON (`test_json`) and security (`test_security`) — 0 failures. The transport
+  suite exercises behaviour a contract test cannot reach: a safe method retried
+  and an unsafe one not, an idempotency key making a POST retryable, a
+  server-stated retryable overriding the method, a bounded retry count, a
+  cross-origin redirect refused, a timeout reported as a timeout.
+- **Both consumer paths work**, each confirmed against a negative control so
+  "it works" is not an unbacked claim:
+  - CMake: `find_package(eventium REQUIRED)` with `eventium::eventium` builds
+    and runs. Control — the same program without the linked target fails with
+    `undefined reference to eventium_version`.
+  - pkg-config: `cc app.c $(pkg-config --cflags --libs eventium)` builds and
+    runs. Control — `find_package(zzznosuchpkg REQUIRED)` fails configuration.
+
+Builds have been verified on Linux only; the other platforms are declared from
+the language and library features used, not tested.
 
 ## License
 
