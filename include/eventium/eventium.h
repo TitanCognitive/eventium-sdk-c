@@ -825,7 +825,7 @@ EVENTIUM_API eventium_status eventium_workspace_select_agent(
 /**
  * Select which Atlas memory a workspace reads and writes.
  *
- * Changes which memory authority answers, and never bypasses D20L.
+ * Changes which memory authority answers, and never bypasses Atlas.
  */
 EVENTIUM_API eventium_status eventium_workspace_select_memory(
     eventium_client_t *c, const char *workspace_id, const char *selection_json,
