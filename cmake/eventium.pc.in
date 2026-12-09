@@ -1,0 +1,26 @@
+# pkg-config metadata for the Eventium C SDK.
+#
+# Copyright 2026 Titan Virtual Corp.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The FULL_ variants are used rather than ${prefix}-relative paths because
+# GNUInstallDirs lets CMAKE_INSTALL_LIBDIR be set to an absolute path; pasting
+# one after ${prefix} produces a path like /usr/local/usr/lib that resolves to
+# nothing and fails only at link time, in someone else's build.
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=@CMAKE_INSTALL_PREFIX@
+libdir=@CMAKE_INSTALL_FULL_LIBDIR@
+includedir=@CMAKE_INSTALL_FULL_INCLUDEDIR@
+
+Name: eventium
+Description: @PROJECT_DESCRIPTION@
+URL: @PROJECT_HOMEPAGE_URL@
+Version: @PROJECT_VERSION@
+
+# libcurl is linked PRIVATE, so it is a dependency of the library and not of
+# the caller's compile line. Requires.private is what a static link needs and
+# what a shared link correctly ignores.
+Requires.private: @EVENTIUM_PC_REQUIRES@
+Cflags: -I${includedir}
+Libs: -L${libdir} -leventium
+Libs.private: -lpthread

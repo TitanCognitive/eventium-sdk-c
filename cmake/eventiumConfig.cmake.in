@@ -1,0 +1,24 @@
+# CMake package configuration for the Eventium C SDK.
+#
+# Copyright 2026 Titan Virtual Corp.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Consumed as:   find_package(eventium REQUIRED)
+#                target_link_libraries(app PRIVATE eventium::eventium)
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# Both are linked PRIVATE, so a SHARED eventium resolves them itself and a
+# consumer never sees them. A STATIC one exports them under $<LINK_ONLY:>,
+# and the consuming project must then be able to find them -- so they are
+# declared unconditionally rather than guessed at from BUILD_SHARED_LIBS,
+# which is a property of OUR build and not of the consumer's.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_dependency(CURL)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/eventiumTargets.cmake")
+
+check_required_components(eventium)

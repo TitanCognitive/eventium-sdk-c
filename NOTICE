@@ -1,0 +1,32 @@
+Eventium SDK for C
+eventium
+Copyright 2026 Titan Virtual Corp.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this file except in compliance with the License. You may obtain a copy of
+the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+License for the specific language governing permissions and limitations under
+the License.
+
+This product includes no third-party source code. Nothing is vendored,
+bundled or modified here, so there is no further attribution to propagate.
+
+It links one third-party library at build time, libcurl (curl license, an
+MIT/X derivative), which is supplied by the consuming system and is neither
+distributed nor modified by this project. On Windows it additionally links
+bcrypt and ws2_32, which are operating-system components. The test suite uses
+no external framework: tests/support/harness.h is part of this project.
+
+It embeds one resource: a copy of the Eventium OpenAPI document, compiled into
+src/generated/contract.c, which this project pins so a client can state which
+API contract it implements without a network call. That document is served
+publicly and unauthenticated by the Eventium gateway and is a description of
+the API, not an implementation of it.
+
+See sdk/LICENSING.md for the dependency audit this summarises.
