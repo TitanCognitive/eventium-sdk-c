@@ -84,7 +84,7 @@ EVENTIUM_API const char *eventium_version(void);
 
 /**
  * The `info.version` of the API contract this build implements, e.g.
- * "2026-08-11". Borrowed; never free it.
+ * "2026-12-09.3". Borrowed; never free it.
  */
 EVENTIUM_API const char *eventium_contract_version(void);
 

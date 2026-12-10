@@ -752,6 +752,13 @@ const eventium_json_t *eventium_json_page_items(const eventium_json_t *page)
          * Appended rather than inserted, so no existing resolution changes.
          */
         "keys",
+        /* api_key_scopes/models added 2026-12-02 with the 37/42 re-pin; appended, never inserted. */
+        "api_key_scopes",
+        "models",
+        /* access_overlays/privileged_grants: GET /api/me/capabilities returns the
+         * CapabilityDocumentV1 with both as arrays (2026-12-09.3 re-pin). Appended. */
+        "access_overlays",
+        "privileged_grants",
         NULL,
     };
     for (size_t i = 0; keys[i]; i++) {
