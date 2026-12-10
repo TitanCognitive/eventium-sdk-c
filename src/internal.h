@@ -290,6 +290,7 @@ eventium_status ev_stream_open_internal(eventium_client_t *client, const char *p
 
 extern const char ev_contract_json[];
 extern const char ev_contract_version_string[];
+extern const size_t ev_contract_path_count;
 
 /* ------------------------------------------------------------ operations */
 

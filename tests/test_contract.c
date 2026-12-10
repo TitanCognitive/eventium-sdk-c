@@ -200,7 +200,14 @@ static void test_the_embedded_contract_is_the_document_we_think_it_is(void)
     EV_CHECK_STR(eventium_contract_version(), ev_contract_version_string);
     EV_CHECK_STR(eventium_contract_json(), ev_contract_json);
 
-    EV_CHECK(eventium_json_object_size(eventium_json_get(document, "paths")) == 34);
+    /* Compared against the GENERATED count, not a literal. The literal form
+     * of this check shipped in v0.1.4 asserting 34 against a document
+     * publishing 37, so the released artifact failed its own suite while the
+     * three version statements above it were all correct. A number a human
+     * maintains beside three that are generated is the one that goes stale. */
+    EV_CHECK(ev_contract_path_count > 0);
+    EV_CHECK(eventium_json_object_size(eventium_json_get(document, "paths"))
+             == ev_contract_path_count);
     eventium_json_free(document);
 }
 
@@ -361,7 +368,38 @@ static void test_keys_has_the_lowest_precedence(void)
     eventium_error_free(error);
 }
 
+/* The three version numbers this package states about ITSELF.
+ *
+ * v0.1.4 shipped with all three disagreeing: the git tag said 0.1.4, the
+ * newest changelog entry said 0.1.3, and EVENTIUM_VERSION_STRING said 0.1.0 --
+ * so every consumer sent `User-Agent: libeventium/0.1.0` whatever they built,
+ * and the public accessor confirmed the wrong value. Nothing in tests/ or
+ * CMakeLists.txt mentioned either name, so there was no guard at all.
+ *
+ * HONEST LIMIT, stated so nobody reads more into a green run than it carries:
+ * this catches a PARTIAL bump -- the numeric macros moved and the string did
+ * not, or the linked library disagrees with the headers it was built from. It
+ * cannot catch "nobody bumped anything", because the git tag and CHANGELOG.md
+ * are outside the translation unit and this library deliberately reads no
+ * files. Closing that needs the build to pass a source directory in; filed in
+ * CHANGELOG.md as a follow-up rather than left implicit. */
+static void test_the_version_the_package_states_about_itself_is_consistent(void)
+{
+    char composed[32];
+    int written = snprintf(composed, sizeof composed, "%d.%d.%d",
+                           EVENTIUM_VERSION_MAJOR, EVENTIUM_VERSION_MINOR,
+                           EVENTIUM_VERSION_PATCH);
+    EV_CHECK(written > 0 && (size_t)written < sizeof composed);
+    EV_CHECK_STR(composed, EVENTIUM_VERSION_STRING);
+
+    /* The library actually linked, which is a separate statement from the
+     * header macros and is what `eventium_version()` reports to a caller. */
+    EV_CHECK_STR(eventium_version(), EVENTIUM_VERSION_STRING);
+}
+
 static const ev_test_case cases[] = {
+    {"the version the package states about itself is consistent",
+     test_the_version_the_package_states_about_itself_is_consistent},
     {"the embedded contract is the document we think it is",
      test_the_embedded_contract_is_the_document_we_think_it_is},
     {"every path this SDK calls is published",

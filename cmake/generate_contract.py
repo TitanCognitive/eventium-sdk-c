@@ -54,6 +54,10 @@ def main() -> int:
     # dropping the indentation halves the .rodata cost. The digest below is
     # over the ORIGINAL bytes so it matches the lock file.
     compact = json.dumps(document, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    path_count = len(document.get("paths", {}))
+    if not path_count:
+        print("the contract publishes no paths", file=sys.stderr)
+        return 1
     file_digest = hashlib.sha256(raw).hexdigest()
 
     rows = byte_rows(compact)
@@ -77,6 +81,16 @@ def main() -> int:
 
 const char ev_contract_version_string[] = "{version}";
 
+/* The number of paths the pinned document publishes.
+ *
+ * GENERATED on purpose. The suite used to assert this count as a hand-written
+ * literal, and at v0.1.4 it still said 34 while the embedded contract
+ * published 37 -- so the published artifact FAILED ITS OWN TEST SUITE. The
+ * three version statements beside it were all correct, because each is
+ * generated or derived; the count was the one number a human maintained.
+ * Generating it puts it inside the same guarantee as the version. */
+const size_t ev_contract_path_count = {path_count};
+
 /* NUL-terminated, so it is usable as a C string. */
 const char ev_contract_json[] = {{
 {body}, 0x00
@@ -85,7 +99,8 @@ const char ev_contract_json[] = {{
         encoding="utf-8",
         newline="\n",
     )
-    print(f"generated {args.output} (contract {version}, {len(compact)} bytes)")
+    print(f"generated {args.output} (contract {version}, {len(compact)} bytes, "
+          f"{path_count} paths)")
     return 0
 
 

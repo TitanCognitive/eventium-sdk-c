@@ -14,6 +14,16 @@
 
 const char ev_contract_version_string[] = "2026-12-10.1";
 
+/* The number of paths the pinned document publishes.
+ *
+ * GENERATED on purpose. The suite used to assert this count as a hand-written
+ * literal, and at v0.1.4 it still said 34 while the embedded contract
+ * published 37 -- so the published artifact FAILED ITS OWN TEST SUITE. The
+ * three version statements beside it were all correct, because each is
+ * generated or derived; the count was the one number a human maintained.
+ * Generating it puts it inside the same guarantee as the version. */
+const size_t ev_contract_path_count = 37;
+
 /* NUL-terminated, so it is usable as a C string. */
 const char ev_contract_json[] = {
     0x7b, 0x22, 0x63, 0x6f, 0x6d, 0x70, 0x6f, 0x6e, 0x65, 0x6e, 0x74, 0x73, 0x22, 0x3a, 0x7b, 0x22,

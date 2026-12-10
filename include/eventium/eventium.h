@@ -76,8 +76,8 @@ extern "C" {
 
 #define EVENTIUM_VERSION_MAJOR 0
 #define EVENTIUM_VERSION_MINOR 1
-#define EVENTIUM_VERSION_PATCH 0
-#define EVENTIUM_VERSION_STRING "0.1.0"
+#define EVENTIUM_VERSION_PATCH 5
+#define EVENTIUM_VERSION_STRING "0.1.5"
 
 /** The library version actually linked, which may differ from the headers. */
 EVENTIUM_API const char *eventium_version(void);

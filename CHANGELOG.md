@@ -9,6 +9,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 Nothing yet.
 
+## [0.1.5] - 2026-12-11
+
+### Fixed
+
+- **The published v0.1.4 artifact failed its own test suite.**
+  `tests/test_contract.c` asserted that the embedded contract publishes 34
+  paths, while the contract it embeds -- `2026-12-10.1`, re-pinned in v0.1.4 --
+  publishes 37. A consumer who ran the test harness that ships inside the
+  release saw `### TESTS FAILED` with 1 failure out of 5,501 checks.
+
+  The three version statements beside that check were all correct, because each
+  is generated or derived: the document's own `info.version`, the generated
+  `ev_contract_version_string`, and the public accessor. The path count was the
+  one number a human maintained. It is now generated too --
+  `ev_contract_path_count`, emitted by `cmake/generate_contract.py` -- so a
+  re-pin cannot leave it behind, and the check compares the document against
+  the generated constant rather than against a literal.
+
+- **`EVENTIUM_VERSION_STRING` was `0.1.0` in every release through v0.1.4**, so
+  every consumer sent `User-Agent: libeventium/0.1.0` whatever they built, and
+  `eventium_version()` confirmed the wrong value to anyone who asked. The three
+  numbers this package states about itself -- the git tag, the newest entry in
+  this file, and the version macro -- disagreed three ways at v0.1.4
+  (`0.1.4` / `0.1.3` / `0.1.0`), and nothing in `tests/` or `CMakeLists.txt`
+  mentioned either name, so there was no guard to fail.
+
+### Added
+
+- `test_the_version_the_package_states_about_itself_is_consistent` checks that
+  `EVENTIUM_VERSION_STRING` matches the `MAJOR.MINOR.PATCH` macros and that the
+  linked library agrees with the headers it was built from.
+
+  **Its limit, stated rather than left implicit:** it catches a *partial* bump,
+  not "nobody bumped anything", because the git tag and this file are outside
+  the translation unit and this library deliberately reads no files at runtime.
+  **Follow-up:** closing that needs the build to pass a source directory into
+  the test target, or the generator to emit the newest changelog heading as a
+  constant the way it now emits the path count. Either is a build change and is
+  deliberately not bundled with a correctness fix.
+
+## [0.1.4] - 2026-12-10
+
+Re-pins the embedded contract to `2026-12-10.1` (file sha256
+`dc42aa80c669bffb9e93b1dc91b0b5024a8501d74a937e05f0476114c0161047`, 126,317
+bytes, 37 paths / 42 operations) and removes two internal references. That
+release of the document scrubs an internal branch name from a schema
+description; no path, operation or schema changed.
+
+*(This entry was missing from the file until 0.1.5 and is reconstructed from
+the published tag.)*
+
 ## [0.1.3] - 2026-12-10
 
 Regenerates the embedded contract to `2026-12-09.3` (file sha256
