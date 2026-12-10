@@ -81,6 +81,6 @@ gated on a registry decision.
 - The suite has no `test_stream.c` or `test_operations.c`. Streaming and the
   operation table are exercised through the other units, but not directly,
   and that is a real coverage gap rather than a stylistic choice.
-- Consolidated-tree result on `integration/sdk-all-11-20261112`: see the
+- Consolidated-tree result from the eleven-SDK integration build: see the
   acceptance matrix; this SDK is built and tested with `gcc:13` plus CMake,
   not with the host toolchain.
