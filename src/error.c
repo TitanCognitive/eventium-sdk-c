@@ -382,9 +382,28 @@ bool ev_should_retry_status(const eventium_error_t *error, const char *method,
      * Absent all three, a 503 on a POST is NOT retried: the request may well
      * have been applied, and a silent duplicate is worse than a visible
      * error.
+     *
+     * "THE CALLER SUPPLIED" IS LOAD-BEARING, and became more so on
+     * 2026-12-11. Since that date this SDK sends an `Idempotency-Key` on
+     * EVERY unsafe request, minting one when the caller has none, because the
+     * gateway requires the header -- `IdempotencyService.claim` defaults to
+     * `required=True` at some fifty call sites, against five operations the
+     * published contract names. So "a key is present" is now true of almost
+     * every write and can no longer mean anything here.
+     *
+     * The minted key deliberately never reaches this function. It makes the
+     * request CONFORM; it does not make a replay SAFE, because on the paths
+     * the contract does not name there is no evidence the gateway holds a
+     * claim to deduplicate against, and a retry there would be a real
+     * duplicate write. A caller who passes their own key is asserting they
+     * want that replay, and that is a different statement.
+     *
+     * The observable retry behaviour of this SDK was unchanged by the header
+     * work. If this parameter is ever fed the effective key instead of the
+     * request's own, that stops being true silently -- which is why
+     * ev_build_headers takes the effective key as a separate argument.
      */
-    if (ev_str_eq_ci(method, "GET") || ev_str_eq_ci(method, "HEAD") ||
-        ev_str_eq_ci(method, "OPTIONS")) {
+    if (ev_method_is_safe(method)) {
         return true;
     }
     if (error->retryable_stated) {
@@ -393,13 +412,18 @@ bool ev_should_retry_status(const eventium_error_t *error, const char *method,
     return idempotency_key && *idempotency_key;
 }
 
+bool ev_method_is_safe(const char *method)
+{
+    return ev_str_eq_ci(method, "GET") || ev_str_eq_ci(method, "HEAD") ||
+           ev_str_eq_ci(method, "OPTIONS");
+}
+
 bool ev_should_retry_connection(const char *method, const char *idempotency_key)
 {
     /* A transport failure does not say whether the server received and acted
      * on the request, so the same rule applies minus the server's own
      * statement, which by definition never arrived. */
-    if (ev_str_eq_ci(method, "GET") || ev_str_eq_ci(method, "HEAD") ||
-        ev_str_eq_ci(method, "OPTIONS")) {
+    if (ev_method_is_safe(method)) {
         return true;
     }
     return idempotency_key && *idempotency_key;

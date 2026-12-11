@@ -43,6 +43,8 @@ int main(int argc, char **argv)
     eventium_config_t *config = NULL;
     eventium_client_t *client = NULL;
     eventium_stream_t *stream = NULL;
+    eventium_json_t *thread = NULL;
+    const char *thread_id = NULL;
     eventium_status status;
     int exit_code = 1;
 
@@ -73,10 +75,42 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    /* thread_id, workspace_id and last_event_id are all optional. Passing a
-     * last_event_id resumes an interrupted turn instead of re-running it;
-     * eventium_stream_last_event_id is where you get one. */
-    status = eventium_chat_stream(client, message, NULL, NULL, NULL, &stream, &error);
+    /*
+     * A TURN HAPPENS INSIDE A THREAD, so create one first and stream against
+     * its id. Earlier copies of this example passed NULL for thread_id, and
+     * thread_id was optional -- so the request it built could not succeed: the
+     * gateway answers 422 VALIDATION_FAILED and names the missing field.
+     */
+    status = eventium_chat_thread_create(client, NULL, NULL, "example", NULL, NULL,
+                                         NULL, &thread, &error);
+    if (status != EVENTIUM_OK) {
+        exit_code = report("POST /api/chat/threads", status, error);
+        goto done;
+    }
+    /*
+     * eventium_chat_thread_id, not eventium_json_get(thread, "id"). The 201 is
+     * an ENVELOPE -- {"schema_version":"1.0","thread":{...,"id":"<uuid>"}} --
+     * and the published contract declares no schema for it, so reading the top
+     * level looks right and silently yields nothing. Two official SDKs shipped
+     * exactly that and handed back a null id from every successful create.
+     */
+    thread_id = eventium_chat_thread_id(thread);
+    if (!thread_id) {
+        fprintf(stderr, "the thread was created but carried no id\n");
+        exit_code = 1;
+        goto done;
+    }
+
+    /*
+     * workspace_id and last_event_id remain optional. RESUMING NEEDS TWO
+     * THINGS: last_event_id AND the same client_request_id the interrupted
+     * turn used -- use eventium_chat_stream_ex to set it. That id is the
+     * turn's execution identity, so reconnecting with a fresh one makes the
+     * server dispatch a SECOND execution instead of re-attaching to the
+     * first: a silent duplicate run rather than a visible error.
+     */
+    status = eventium_chat_stream(client, message, thread_id, NULL, NULL, &stream,
+                                  &error);
     if (status != EVENTIUM_OK) {
         exit_code = report("POST /api/chat/stream", status, error);
         goto done;
@@ -128,6 +162,8 @@ int main(int argc, char **argv)
 
 done:
     eventium_stream_free(stream);
+    /* thread_id points INTO thread, so it must not outlive it. */
+    eventium_json_free(thread);
     eventium_client_free(client);
     eventium_config_free(config);
     eventium_global_cleanup();

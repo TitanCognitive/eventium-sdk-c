@@ -69,6 +69,32 @@ void ev_mock_push_chunked(ev_mock_t *mock, int status, const char *content_type,
 void ev_mock_push_truncated(ev_mock_t *mock, int status, const char *content_type,
                             const char *body, size_t bytes);
 
+/**
+ * Turn contract enforcement off (it is ON by default).
+ *
+ * The server refuses a non-conforming request with 422 VALIDATION_FAILED, as
+ * production does: every header the pinned contract marks required for the
+ * operation, plus an `Idempotency-Key` on every unsafe method whatever path it
+ * is on. Before 2026-12-11 it checked none of that, which is why four releases
+ * shipped two chat operations that could not succeed while the suite was green.
+ *
+ * Switch it off only to exercise a layer below conformance -- or to show what
+ * the old mock did, which test_conformance does deliberately.
+ */
+void ev_mock_set_enforce_contract(ev_mock_t *mock, bool enforce);
+
+/**
+ * How many (method, path, required header) rules were DERIVED from the pinned
+ * contract.
+ *
+ * Exposed so a test can assert it is NON-EMPTY. Every parameter in that
+ * contract is declared through a `$ref`, so a derivation that failed to
+ * resolve them would find zero required headers and enforce nothing while
+ * still reporting success -- the exact blindness this guard replaced. An empty
+ * set is a broken check, not a clean result.
+ */
+size_t ev_mock_contract_requirement_count(void);
+
 /** How many requests have been received. */
 size_t ev_mock_request_count(const ev_mock_t *mock);
 
@@ -83,6 +109,17 @@ const ev_mock_request *ev_mock_last(const ev_mock_t *mock);
  * The returned string is owned by the caller.
  */
 char *ev_mock_header(const ev_mock_request *request, const char *name);
+
+/**
+ * Send a raw HTTP request and return the raw response. 0 on success.
+ *
+ * For testing the conformance refusal itself. Since 0.1.6 the SDK sends an
+ * Idempotency-Key on every unsafe method, so no request built through the
+ * client can be missing one -- and the refusal branch would never run in any
+ * test. This sends bytes the SDK would never build.
+ */
+int ev_mock_raw_exchange(const ev_mock_t *mock, const char *request_text,
+                         char *out, size_t out_len);
 
 /** Drop the recorded requests and any queued responses. */
 void ev_mock_reset(ev_mock_t *mock);

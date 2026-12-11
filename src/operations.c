@@ -205,9 +205,18 @@ static bool ev_is_uuid(const char *value)
 /* Request helpers                                                       */
 /* ===================================================================== */
 
-eventium_status ev_call(eventium_client_t *client, const char *method,
-                        const char *path, const char *json_body,
-                        eventium_json_t **out, eventium_error_t **error)
+/**
+ * Send `method path`, optionally with a CALLER-supplied idempotency key.
+ *
+ * A NULL key does not mean "send no header". Since 0.1.6 the transport mints
+ * one for every unsafe method, because the gateway requires it. What a NULL
+ * here does mean is that the key is not the caller's, and therefore must not
+ * make an unsafe method retryable -- that distinction is kept in client.c.
+ */
+static eventium_status ev_call_keyed(eventium_client_t *client, const char *method,
+                                     const char *path, const char *json_body,
+                                     const char *idempotency_key,
+                                     eventium_json_t **out, eventium_error_t **error)
 {
     if (!path) {
         /* Only reachable through a bad ev_path() name, which the coverage
@@ -223,11 +232,22 @@ eventium_status ev_call(eventium_client_t *client, const char *method,
     if (json_body) {
         status = eventium_request_set_json_body(request, json_body, error);
     }
+    if (status == EVENTIUM_OK && ev_has_text(idempotency_key)) {
+        status = eventium_request_set_idempotency_key(request, idempotency_key,
+                                                      error);
+    }
     if (status == EVENTIUM_OK) {
         status = eventium_send(client, request, out, error);
     }
     eventium_request_free(request);
     return status;
+}
+
+eventium_status ev_call(eventium_client_t *client, const char *method,
+                        const char *path, const char *json_body,
+                        eventium_json_t **out, eventium_error_t **error)
+{
+    return ev_call_keyed(client, method, path, json_body, NULL, out, error);
 }
 
 /**
@@ -324,9 +344,12 @@ static void ev_body_json(ev_body *body, const char *key, const char *json_text)
 }
 
 /** Serialise, send, and release the body. */
-static eventium_status ev_body_send(eventium_client_t *client, const char *method,
-                                    const char *path, ev_body *body,
-                                    eventium_json_t **out, eventium_error_t **error)
+static eventium_status ev_body_send_keyed(eventium_client_t *client,
+                                          const char *method, const char *path,
+                                          ev_body *body,
+                                          const char *idempotency_key,
+                                          eventium_json_t **out,
+                                          eventium_error_t **error)
 {
     if (body->failed) {
         const char *key = body->invalid_key;
@@ -346,9 +369,16 @@ static eventium_status ev_body_send(eventium_client_t *client, const char *metho
     if (status != EVENTIUM_OK) {
         return status;
     }
-    status = ev_call(client, method, path, text, out, error);
+    status = ev_call_keyed(client, method, path, text, idempotency_key, out, error);
     eventium_string_free(text);
     return status;
+}
+
+static eventium_status ev_body_send(eventium_client_t *client, const char *method,
+                                    const char *path, ev_body *body,
+                                    eventium_json_t **out, eventium_error_t **error)
+{
+    return ev_body_send_keyed(client, method, path, body, NULL, out, error);
 }
 
 /**
@@ -359,10 +389,13 @@ static eventium_status ev_body_send(eventium_client_t *client, const char *metho
  * not. The caller's exact bytes are forwarded once they are proven to be a
  * non-empty object.
  */
-static eventium_status ev_call_object(eventium_client_t *client, const char *method,
-                                      const char *path, const char *json_text,
-                                      const char *name, eventium_json_t **out,
-                                      eventium_error_t **error)
+static eventium_status ev_call_object_keyed(eventium_client_t *client,
+                                            const char *method, const char *path,
+                                            const char *json_text,
+                                            const char *name,
+                                            const char *idempotency_key,
+                                            eventium_json_t **out,
+                                            eventium_error_t **error)
 {
     eventium_json_t *parsed = NULL;
     if (!ev_has_text(json_text) ||
@@ -378,7 +411,17 @@ static eventium_status ev_call_object(eventium_client_t *client, const char *met
         return ev_failf(error, EVENTIUM_ERR_INVALID_ARGUMENT, "INVALID_ARGUMENT",
                         "%s must be a non-empty JSON object", name);
     }
-    return ev_call(client, method, path, json_text, out, error);
+    return ev_call_keyed(client, method, path, json_text, idempotency_key, out,
+                         error);
+}
+
+static eventium_status ev_call_object(eventium_client_t *client, const char *method,
+                                      const char *path, const char *json_text,
+                                      const char *name, eventium_json_t **out,
+                                      eventium_error_t **error)
+{
+    return ev_call_object_keyed(client, method, path, json_text, name, NULL, out,
+                                error);
 }
 
 /* ===================================================================== */
@@ -743,14 +786,64 @@ eventium_status eventium_chat_threads_list(eventium_client_t *c,
     return ev_call(c, "GET", ev_path("chatThreads"), NULL, out, error);
 }
 
-eventium_status eventium_chat_thread_create(eventium_client_t *c, const char *mode,
-                                            const char *client_thread_id,
-                                            const char *title,
-                                            const char *workspace_id,
-                                            const char *project_id,
-                                            const char *channel_id,
-                                            eventium_json_t **out,
-                                            eventium_error_t **error)
+/**
+ * The `mode` enum of POST /api/chat/stream.
+ *
+ * A DIFFERENT closed set from thread creation's "single"/"multi" below.
+ * Adjacent operations, different enumerations: sending a thread mode here is
+ * a 422 from the gateway, so it is refused locally instead. The server treats
+ * `mode` as OPTIONAL and defaults it to "auto", so this validates a value
+ * that was supplied and never demands one.
+ */
+static bool ev_is_stream_mode(const char *value)
+{
+    return ev_str_eq_ci(value, "auto") || ev_str_eq_ci(value, "write") ||
+           ev_str_eq_ci(value, "rule");
+}
+
+const char *eventium_chat_thread_id(const eventium_json_t *response)
+{
+    if (!response) {
+        return NULL;
+    }
+    /*
+     * POST /api/chat/threads answers with an ENVELOPE:
+     *
+     *   {"schema_version": "1.0", "thread": {..., "id": "<uuid>"}}
+     *
+     * Reading "id" off the outer object yields nothing, and nothing fails --
+     * the caller simply receives a null id from a successful create. Measured
+     * on the java and kotlin SDKs on 2026-12-11, where exactly that happened
+     * on every call and no test caught it, because the fixtures returned the
+     * id flat.
+     *
+     * Both shapes are accepted: several fixtures and some gateway responses
+     * are flat, and a helper that handled only the envelope would move the
+     * bug rather than fix it. This SDK hands back the whole decoded document
+     * from create, so it never had the defect itself -- this exists so the
+     * documented flow (create a thread, then stream against its id) can be
+     * written correctly in C without every caller rediscovering the envelope.
+     */
+    const eventium_json_t *thread = eventium_json_get(response, "thread");
+    const eventium_json_t *holder = thread ? thread : response;
+    const eventium_json_t *id = eventium_json_get(holder, "id");
+    if (!id) {
+        /* Some collection shapes name it thread_id; the gateway is not
+         * uniform and this costs one lookup. */
+        id = eventium_json_get(holder, "thread_id");
+    }
+    return eventium_json_string(id, NULL);
+}
+
+eventium_status eventium_chat_thread_create_ex(eventium_client_t *c, const char *mode,
+                                               const char *client_thread_id,
+                                               const char *title,
+                                               const char *workspace_id,
+                                               const char *project_id,
+                                               const char *channel_id,
+                                               const char *idempotency_key,
+                                               eventium_json_t **out,
+                                               eventium_error_t **error)
 {
     EV_CHECK_OPTIONAL_UUID(client_thread_id, "client_thread_id");
     EV_CHECK_OPTIONAL_UUID(workspace_id, "workspace_id");
@@ -791,33 +884,149 @@ eventium_status eventium_chat_thread_create(eventium_client_t *c, const char *mo
     if (ev_has_text(channel_id)) {
         ev_body_str(&body, "channel_id", channel_id);
     }
-    eventium_status status = ev_body_send(c, "POST", ev_path("chatThreads"), &body,
-                                          out, error);
+    eventium_status status = ev_body_send_keyed(c, "POST", ev_path("chatThreads"),
+                                                &body, idempotency_key, out, error);
     free(minted);
     return status;
 }
 
-eventium_status eventium_chat_stream(eventium_client_t *c, const char *message,
-                                     const char *thread_id,
-                                     const char *workspace_id,
-                                     const char *last_event_id,
-                                     eventium_stream_t **out,
-                                     eventium_error_t **error)
+eventium_status eventium_chat_thread_create(eventium_client_t *c, const char *mode,
+                                            const char *client_thread_id,
+                                            const char *title,
+                                            const char *workspace_id,
+                                            const char *project_id,
+                                            const char *channel_id,
+                                            eventium_json_t **out,
+                                            eventium_error_t **error)
+{
+    return eventium_chat_thread_create_ex(c, mode, client_thread_id, title,
+                                          workspace_id, project_id, channel_id,
+                                          NULL, out, error);
+}
+
+eventium_status eventium_chat_stream_ex(eventium_client_t *c, const char *message,
+                                        const char *thread_id, const char *mode,
+                                        const char *client_request_id,
+                                        const char *message_id,
+                                        const char *workspace_id,
+                                        const char *context_json,
+                                        const char *rule_json,
+                                        const char *last_event_id,
+                                        const char *idempotency_key,
+                                        eventium_stream_t **out,
+                                        eventium_error_t **error)
 {
     EV_NEED_TEXT(message, "message");
+    /*
+     * REQUIRED since 0.1.6, and it used to be optional. A turn happens inside
+     * a thread: without thread_id the gateway answers 422 and names it, so
+     * every one-argument call this SDK documented could not succeed. Raising
+     * here turns that into a sentence naming the missing argument, before a
+     * request is spent.
+     */
+    EV_NEED_UUID(thread_id, "thread_id");
     EV_CHECK_OPTIONAL_UUID(workspace_id, "workspace_id");
+    EV_CHECK_OPTIONAL_UUID(client_request_id, "client_request_id");
+    EV_CHECK_OPTIONAL_UUID(message_id, "message_id");
+    if (ev_has_text(mode) && !ev_is_stream_mode(mode)) {
+        return ev_failf(error, EVENTIUM_ERR_INVALID_ARGUMENT, "INVALID_ARGUMENT",
+                        "mode must be one of auto, rule, write, received "
+                        "\"%s\" (the single/multi enum belongs to thread "
+                        "creation and is refused here)",
+                        mode);
+    }
+
+    /*
+     * client_request_id is the turn's DURABLE EXECUTION IDENTITY, not a trace
+     * id, and it is TOP-LEVEL rather than a member of message. The gateway
+     * uses it to decide whether an arriving request is a new turn or a
+     * reconnect to one already running, so a reconnect carrying an unknown
+     * value makes the server dispatch a SECOND execution instead of
+     * re-attaching -- a silent duplicate run rather than a visible error.
+     * Mint once per logical turn and re-send the same value when resuming.
+     */
+    char *minted_request_id = NULL;
+    if (!ev_has_text(client_request_id)) {
+        minted_request_id = ev_uuid4();
+        if (!minted_request_id) {
+            return ev_failf(error, EVENTIUM_ERR_CONFIG, "NO_RANDOM_SOURCE",
+                            "no cryptographic random source is available to "
+                            "mint client_request_id; pass one explicitly");
+        }
+    }
+    /*
+     * message.id is required by the server but is NOT surfaced at the top
+     * level of the published schema, so a reader of the contract alone would
+     * not know to send it.
+     */
+    char *minted_message_id = NULL;
+    if (!ev_has_text(message_id)) {
+        minted_message_id = ev_uuid4();
+        if (!minted_message_id) {
+            free(minted_request_id);
+            return ev_failf(error, EVENTIUM_ERR_CONFIG, "NO_RANDOM_SOURCE",
+                            "no cryptographic random source is available to "
+                            "mint message.id; pass one explicitly");
+        }
+    }
 
     ev_body body;
     ev_body_init(&body);
-    ev_body_str(&body, "message", message);
-    if (ev_has_text(thread_id)) {
-        ev_body_str(&body, "thread_id", thread_id);
+    /* schema_version is pinned by the contract and is not a caller choice. */
+    ev_body_str(&body, "schema_version", "1.0");
+    ev_body_str(&body, "thread_id", thread_id);
+    ev_body_str(&body, "client_request_id",
+                minted_request_id ? minted_request_id : client_request_id);
+
+    /*
+     * message is an OBJECT. Through 0.1.5 this SDK sent {"message": "<text>"}
+     * and the gateway answered 422 VALIDATION_FAILED, "message must be an
+     * object." -- measured against production on 2026-12-11. The offline
+     * suite never saw it, because the test gateway accepted whatever shape
+     * arrived.
+     */
+    eventium_json_t *message_object = ev_json_new(EVENTIUM_JSON_OBJECT);
+    if (message_object) {
+        eventium_json_t *id_value = ev_json_new_string(
+            minted_message_id ? minted_message_id : message_id);
+        eventium_json_t *content_value = ev_json_new_string(message);
+        if (!id_value || !content_value ||
+            ev_json_object_set(message_object, "id", id_value) != 0) {
+            eventium_json_free(id_value);
+            eventium_json_free(content_value);
+            eventium_json_free(message_object);
+            message_object = NULL;
+        } else if (ev_json_object_set(message_object, "content",
+                                      content_value) != 0) {
+            eventium_json_free(content_value);
+            eventium_json_free(message_object);
+            message_object = NULL;
+        }
     }
+    ev_body_put(&body, "message", message_object);
+
+    ev_body_str(&body, "mode", ev_has_text(mode) ? mode : "auto");
     if (ev_has_text(workspace_id)) {
+        /*
+         * Not in the contract's schema for this operation -- it belongs to
+         * thread creation. Still forwarded, because it was already being
+         * sent and removing it would break a caller for no measured gain.
+         */
         ev_body_str(&body, "workspace_id", workspace_id);
     }
+    ev_body_json(&body, "context", context_json);
+    ev_body_json(&body, "rule", rule_json);
+
+    free(minted_request_id);
+    free(minted_message_id);
+
     if (body.failed) {
+        const char *invalid = body.invalid_key;
         eventium_json_free(body.object);
+        if (invalid) {
+            return ev_failf(error, EVENTIUM_ERR_INVALID_ARGUMENT,
+                            "INVALID_ARGUMENT", "%s must be valid JSON", invalid);
+        }
         return ev_failf(error, EVENTIUM_ERR_OUT_OF_MEMORY, "OUT_OF_MEMORY",
                         "out of memory building the request body");
     }
@@ -828,9 +1037,21 @@ eventium_status eventium_chat_stream(eventium_client_t *c, const char *message,
         return status;
     }
     status = ev_stream_open_internal(c, ev_path("chatStream"), text, last_event_id,
-                                     out, error);
+                                     idempotency_key, out, error);
     eventium_string_free(text);
     return status;
+}
+
+eventium_status eventium_chat_stream(eventium_client_t *c, const char *message,
+                                     const char *thread_id,
+                                     const char *workspace_id,
+                                     const char *last_event_id,
+                                     eventium_stream_t **out,
+                                     eventium_error_t **error)
+{
+    return eventium_chat_stream_ex(c, message, thread_id, NULL, NULL, NULL,
+                                   workspace_id, NULL, NULL, last_event_id, NULL,
+                                   out, error);
 }
 
 /* ===================================================================== */
@@ -1008,11 +1229,19 @@ eventium_status eventium_media_upload_init(eventium_client_t *c,
     return status;
 }
 
-eventium_status eventium_workspace_select_agent(eventium_client_t *c,
-                                                const char *workspace_id,
-                                                const char *selection_json,
-                                                eventium_json_t **out,
-                                                eventium_error_t **error)
+/*
+ * POST, not PUT. The method was measured against production on 2026-12-11:
+ * PUT /api/workspaces/<uuid>/agent-selection answers 405 method not allowed,
+ * while POST routes. Three of the eleven official SDKs sent PUT; this one did
+ * not, and test_conformance now asserts it so a regression fails a test
+ * rather than a release.
+ */
+eventium_status eventium_workspace_select_agent_ex(eventium_client_t *c,
+                                                   const char *workspace_id,
+                                                   const char *selection_json,
+                                                   const char *idempotency_key,
+                                                   eventium_json_t **out,
+                                                   eventium_error_t **error)
 {
     EV_NEED_UUID(workspace_id, "workspace_id");
     char *path = ev_fill_path(ev_path("workspaceAgentSelection"), "workspace_id",
@@ -1021,8 +1250,40 @@ eventium_status eventium_workspace_select_agent(eventium_client_t *c,
         return ev_failf(error, EVENTIUM_ERR_OUT_OF_MEMORY, "OUT_OF_MEMORY",
                         "out of memory building the path");
     }
-    eventium_status status = ev_call_object(c, "POST", path, selection_json,
-                                            "selection_json", out, error);
+    eventium_status status = ev_call_object_keyed(c, "POST", path, selection_json,
+                                                  "selection_json",
+                                                  idempotency_key, out, error);
+    free(path);
+    return status;
+}
+
+eventium_status eventium_workspace_select_agent(eventium_client_t *c,
+                                                const char *workspace_id,
+                                                const char *selection_json,
+                                                eventium_json_t **out,
+                                                eventium_error_t **error)
+{
+    return eventium_workspace_select_agent_ex(c, workspace_id, selection_json,
+                                              NULL, out, error);
+}
+
+eventium_status eventium_workspace_select_memory_ex(eventium_client_t *c,
+                                                    const char *workspace_id,
+                                                    const char *selection_json,
+                                                    const char *idempotency_key,
+                                                    eventium_json_t **out,
+                                                    eventium_error_t **error)
+{
+    EV_NEED_UUID(workspace_id, "workspace_id");
+    char *path = ev_fill_path(ev_path("workspaceMemorySelection"), "workspace_id",
+                              workspace_id);
+    if (!path) {
+        return ev_failf(error, EVENTIUM_ERR_OUT_OF_MEMORY, "OUT_OF_MEMORY",
+                        "out of memory building the path");
+    }
+    eventium_status status = ev_call_object_keyed(c, "POST", path, selection_json,
+                                                  "selection_json",
+                                                  idempotency_key, out, error);
     free(path);
     return status;
 }
@@ -1033,15 +1294,6 @@ eventium_status eventium_workspace_select_memory(eventium_client_t *c,
                                                  eventium_json_t **out,
                                                  eventium_error_t **error)
 {
-    EV_NEED_UUID(workspace_id, "workspace_id");
-    char *path = ev_fill_path(ev_path("workspaceMemorySelection"), "workspace_id",
-                              workspace_id);
-    if (!path) {
-        return ev_failf(error, EVENTIUM_ERR_OUT_OF_MEMORY, "OUT_OF_MEMORY",
-                        "out of memory building the path");
-    }
-    eventium_status status = ev_call_object(c, "POST", path, selection_json,
-                                            "selection_json", out, error);
-    free(path);
-    return status;
+    return eventium_workspace_select_memory_ex(c, workspace_id, selection_json,
+                                               NULL, out, error);
 }

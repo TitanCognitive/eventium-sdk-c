@@ -81,7 +81,7 @@ official SDK, this one included.
 | Identity | `eventium_me_scopes`, `eventium_me_capabilities`, `eventium_verify_credential` |
 | API keys | `eventium_api_keys_list`, `..._create`, `..._delete` |
 | Webhooks | `eventium_webhook_event_types`, `..._endpoints_list`, `..._endpoint_create`, `..._endpoint_update`, `..._endpoint_delete`, `..._deliveries`, `..._send_test` |
-| Chat | `eventium_chat_threads_list`, `eventium_chat_thread_create`, `eventium_chat_stream` |
+| Chat | `eventium_chat_threads_list`, `eventium_chat_thread_create`(`_ex`), `eventium_chat_thread_id`, `eventium_chat_stream`(`_ex`) |
 | MCP and skills | `eventium_mcp_tools_list`, `..._tool_install`, `..._tool_invoke`, `eventium_skills_list`, `eventium_skill_install` |
 | Marketplace | `eventium_marketplace_listings`, `..._listing_create`, `..._install` |
 | Documents and media | `eventium_documents_ingest`, `eventium_media_upload_init` |
@@ -157,11 +157,29 @@ Separate connect, request and stream timeouts, because a streamed turn is
 legitimately long while a connect that takes that long is broken.
 
 A failed request is retried with exponential backoff and jitter, honouring
-`Retry-After`. A **non-idempotent** request without an idempotency key is not
-replayed on a transient failure unless the server itself said
-`retryable: true`: it may already have been applied, and a silent duplicate is
-worse than a visible error. Set `eventium_request_set_idempotency_key` to opt
-a write into retrying.
+`Retry-After`. A **non-idempotent** request without a **caller-supplied**
+idempotency key is not replayed on a transient failure unless the server
+itself said `retryable: true`: it may already have been applied, and a silent
+duplicate is worse than a visible error. Set
+`eventium_request_set_idempotency_key` to opt a write into retrying.
+
+**"Caller-supplied" is the operative word, and it changed meaning in 0.1.6.**
+Since 0.1.6 this library sends an `Idempotency-Key` on *every* unsafe method,
+minting one when you have not set one, because the gateway requires the header
+— `POST /api/chat/threads` answers `422 VALIDATION_FAILED` without it. So "a
+key is present" is now true of nearly every write and no longer tells you
+anything about retry.
+
+A minted key makes a request **conform**; it does not make a replay **safe**,
+and it deliberately does not change retry eligibility. The contract names the
+header on five operations while the gateway enforces it far more widely, and
+on the paths it does not name there is no evidence of a claim to deduplicate
+against — so a retry there would be a genuine duplicate write. Passing your
+own key is how you assert you want that replay, and it is also the only way a
+retry can be safe across a process boundary: a key the library minted is one
+you never saw, so you cannot deliberately re-send it.
+
+Safe methods (`GET`, `HEAD`, `OPTIONS`) get no key.
 
 ## Streaming chat
 
@@ -175,8 +193,37 @@ terminal `done`. After a clean loop, `eventium_stream_completed` is what
 separates "the turn finished" from "the connection stopped" — see
 `examples/chat_stream.c`.
 
+**A turn happens inside a thread.** `thread_id` is required as of 0.1.6 — it
+was optional, and the one-argument form earlier copies of this file showed
+built a request that cannot succeed. Create a thread, then stream against its
+id:
+
+```c
+eventium_json_t *thread = NULL;
+eventium_chat_thread_create(client, NULL, NULL, "a title", NULL, NULL, NULL,
+                            &thread, &error);
+
+/* Not eventium_json_get(thread, "id"): the 201 is an ENVELOPE,
+   {"schema_version":"1.0","thread":{...,"id":"<uuid>"}}, and the published
+   contract declares no schema for it -- so reading the top level looks right
+   and silently yields nothing. Two official SDKs shipped exactly that. */
+const char *thread_id = eventium_chat_thread_id(thread);
+
+eventium_chat_stream(client, "hello", thread_id, NULL, NULL, &stream, &error);
+```
+
 `eventium_stream_last_event_id` gives you the value to pass back as
-`last_event_id`, which **resumes** a turn rather than re-running it.
+`last_event_id`, which **resumes** a turn rather than re-running it — but
+resuming needs **two** things, and the second has no default that is correct.
+Pass `last_event_id` **and the same `client_request_id` the interrupted turn
+used**, via `eventium_chat_stream_ex`.
+
+That id is the turn's durable execution identity. Reconnecting with a value
+the server does not recognise makes it **dispatch a second execution** rather
+than re-attach to the first: a silent duplicate run, not a visible error. So
+mint one per logical turn with `eventium_chat_stream_ex` and keep it — leaving
+it `NULL` mints a fresh one, which is right for a new turn and wrong for a
+reconnect.
 
 ## Threading
 
@@ -283,7 +330,7 @@ missing export fails their build rather than someone else's install.
 
 ## Status
 
-**Version 0.1.0, a tagged source release.** C has no central package index, so
+**Version 0.1.6, a tagged source release.** C has no central package index, so
 the library is distributed as a git tag you clone or fetch and build — there is
 nothing to `apt install`. The ABI is pre-release and not yet frozen, and no
 other Eventium surface yet claims it as released.

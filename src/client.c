@@ -270,7 +270,9 @@ static bool ev_same_origin(const char *a, const char *b)
 /* Declared in internal.h, because stream.c must send the same headers. */
 struct curl_slist *ev_build_headers(const eventium_client_t *client,
                                            const eventium_request_t *request,
-                                           const char *accept, bool *out_of_memory)
+                                           const char *accept,
+                                           const char *idempotency_key,
+                                           bool *out_of_memory)
 {
     struct curl_slist *list = NULL;
     ev_buf line;
@@ -309,8 +311,34 @@ struct curl_slist *ev_build_headers(const eventium_client_t *client,
     if (request->body) {
         EV_ADD("Content-Type: %s", "application/json");
     }
-    if (request->idempotency_key) {
-        EV_ADD("Idempotency-Key: %s", request->idempotency_key);
+    /*
+     * Sent on EVERY unsafe request, not only on the operations the published
+     * contract marks it required for.
+     *
+     * Measured against the deployed service on 2026-12-11:
+     *
+     *   POST /api/chat/threads  without it -> 422 VALIDATION_FAILED,
+     *                                        details.field "Idempotency-Key"
+     *                           with it    -> 201, thread created
+     *
+     * The contract declares the header required on five operations. The
+     * server enforces considerably more: IdempotencyService.claim takes
+     * required=True by default and is called from about fifty non-test sites,
+     * exactly one of which opts out. An SDK that implemented the contract
+     * perfectly would therefore still omit the header on roughly twenty-five
+     * server-enforced paths, and would break again the day a twenty-sixth
+     * appeared. The product's own web client does not consult the contract
+     * either -- it sets the header on every non-GET/HEAD request -- and that
+     * is the behaviour copied here.
+     *
+     * `idempotency_key` is already the effective value: the caller's if they
+     * set one, otherwise minted once per logical call by the layer above, so
+     * that every attempt of one call carries the same value. It deliberately
+     * does NOT feed the retry predicates; see this function's declaration in
+     * internal.h for why that separation is load-bearing.
+     */
+    if (idempotency_key && *idempotency_key) {
+        EV_ADD("Idempotency-Key: %s", idempotency_key);
     }
     if (request->request_id) {
         /* The gateway echoes X-Request-ID into error envelopes, which is how
@@ -362,12 +390,15 @@ static void ev_log_request(const eventium_client_t *client, const char *method,
 
 eventium_status ev_transport_perform(eventium_client_t *client, const char *url,
                                      const eventium_request_t *request,
-                                     const char *accept, ev_response *out,
+                                     const char *accept,
+                                     const char *idempotency_key,
+                                     ev_response *out,
                                      eventium_error_t **error)
 {
     ev_pool *pool = (ev_pool *)client->pool;
     bool out_of_memory = false;
-    struct curl_slist *headers = ev_build_headers(client, request, accept, &out_of_memory);
+    struct curl_slist *headers = ev_build_headers(client, request, accept,
+                                                  idempotency_key, &out_of_memory);
     if (out_of_memory) {
         return ev_failf(error, EVENTIUM_ERR_OUT_OF_MEMORY, "OUT_OF_MEMORY",
                         "out of memory building request headers");
@@ -719,9 +750,11 @@ eventium_status eventium_request_set_cancel(eventium_request_t *request,
 /* ------------------------------------------------------- the send loop */
 
 /** The one place retries and redirects are decided. */
-static eventium_status ev_send_internal(eventium_client_t *client,
+static eventium_status ev_send_attempts(eventium_client_t *client,
                                         const eventium_request_t *request,
-                                        const char *accept, ev_response *response,
+                                        const char *accept,
+                                        const char *idempotency_key,
+                                        ev_response *response,
                                         eventium_error_t **error)
 {
     char *url = ev_build_url(client->config->base_url, request);
@@ -742,7 +775,8 @@ static eventium_status ev_send_internal(eventium_client_t *client,
     for (;;) {
         ev_response_reset(response);
         eventium_error_t *transport_error = NULL;
-        status = ev_transport_perform(client, url, request, accept, response,
+        status = ev_transport_perform(client, url, request, accept,
+                                      idempotency_key, response,
                                       &transport_error);
         if (status != EVENTIUM_OK) {
             bool retryable_class = (status == EVENTIUM_ERR_CONNECTION ||
@@ -852,6 +886,79 @@ static eventium_status ev_send_internal(eventium_client_t *client,
         free(url);
         return EVENTIUM_OK;
     }
+}
+
+/**
+ * Mint the effective Idempotency-Key, then run the attempt loop.
+ *
+ * ONE key per LOGICAL CALL, not one per attempt. That is the whole point of
+ * the header: a retried write carrying the same key is deduplicated by the
+ * gateway rather than applied twice, so a fresh key per attempt would send
+ * the SDK's own retry back to being a second create. It is minted here --
+ * outside the loop in ev_send_attempts -- so the stability is structural
+ * rather than something a reader has to verify by tracing the retry rule.
+ *
+ * The caller's key always wins. A key this SDK minted is one the caller never
+ * saw, so they cannot deliberately re-send it across a process boundary; a
+ * caller who needs a retry to be safe after a crash must pass their own, and
+ * eventium_request_set_idempotency_key is how.
+ *
+ * WHEN NO CSPRNG IS AVAILABLE this proceeds WITHOUT the header rather than
+ * failing the request. ev_uuid4 returns NULL only where the platform offers
+ * no random source at all, and the alternative -- refusing every write on
+ * such a host -- turns a degraded platform into an unusable SDK. The request
+ * then reaches the gateway exactly as every release before 0.1.6 built it,
+ * and the gateway's own 422 names the missing header, which is a better
+ * diagnostic than anything invented here. It is logged, because silent
+ * degradation is how this defect survived four releases in the first place.
+ */
+static eventium_status ev_send_internal(eventium_client_t *client,
+                                        const eventium_request_t *request,
+                                        const char *accept, ev_response *response,
+                                        eventium_error_t **error)
+{
+    /*
+     * A caller can also set the header the long way round, with
+     * eventium_request_add_header("Idempotency-Key", ...) instead of the
+     * setter. Those headers are appended AFTER this one in ev_build_headers,
+     * so minting on top of one would send the header TWICE -- and the
+     * gateway reads the first, which would be ours. The caller's deliberate
+     * value would be silently overridden by a random one, which is worse
+     * than either sending or not sending a key.
+     *
+     * This is only reachable because the header is now unconditional; before
+     * 0.1.6 request->idempotency_key was NULL here and the caller's single
+     * header went out alone.
+     */
+    bool caller_set_it_as_a_header = false;
+    for (size_t i = 0; i < request->header_count; i++) {
+        if (ev_str_eq_ci(request->headers[i].name, "Idempotency-Key")) {
+            caller_set_it_as_a_header = true;
+            break;
+        }
+    }
+
+    char *minted = NULL;
+    const char *effective = request->idempotency_key;
+    if (!(effective && *effective) && !caller_set_it_as_a_header &&
+        !ev_method_is_safe(request->method)) {
+        minted = ev_uuid4();
+        if (minted) {
+            effective = minted;
+        } else {
+            ev_log(client->config, EVENTIUM_LOG_WARN,
+                   "eventium no random source to mint an Idempotency-Key; "
+                   "sending method=%s path=%s without one, which the gateway "
+                   "refuses with 422 VALIDATION_FAILED on most write paths. "
+                   "Pass one with eventium_request_set_idempotency_key.",
+                   request->method, request->path);
+            effective = NULL;
+        }
+    }
+    eventium_status status = ev_send_attempts(client, request, accept, effective,
+                                              response, error);
+    free(minted);
+    return status;
 }
 
 eventium_status eventium_send(eventium_client_t *client,

@@ -76,8 +76,8 @@ extern "C" {
 
 #define EVENTIUM_VERSION_MAJOR 0
 #define EVENTIUM_VERSION_MINOR 1
-#define EVENTIUM_VERSION_PATCH 5
-#define EVENTIUM_VERSION_STRING "0.1.5"
+#define EVENTIUM_VERSION_PATCH 6
+#define EVENTIUM_VERSION_STRING "0.1.6"
 
 /** The library version actually linked, which may differ from the headers. */
 EVENTIUM_API const char *eventium_version(void);
@@ -755,10 +755,75 @@ EVENTIUM_API eventium_status eventium_chat_thread_create(
     const char *title, const char *workspace_id, const char *project_id,
     const char *channel_id, eventium_json_t **out, eventium_error_t **error);
 
-/** Open a chat stream. Every parameter after `message` may be NULL. */
+/**
+ * Create a thread, with a caller-supplied `Idempotency-Key`.
+ *
+ * Identical to eventium_chat_thread_create except that `idempotency_key` may
+ * be given. The header is sent either way -- one is minted when this is NULL,
+ * because the gateway requires it -- but only a key the CALLER chose makes
+ * this SDK willing to retry the POST automatically, since only the caller can
+ * re-send a value they know across a process boundary.
+ */
+EVENTIUM_API eventium_status eventium_chat_thread_create_ex(
+    eventium_client_t *c, const char *mode, const char *client_thread_id,
+    const char *title, const char *workspace_id, const char *project_id,
+    const char *channel_id, const char *idempotency_key, eventium_json_t **out,
+    eventium_error_t **error);
+
+/**
+ * Read the thread id out of an eventium_chat_thread_create response.
+ *
+ * Returns a pointer into `response`, valid until it is freed, or NULL.
+ *
+ * The gateway answers with an envelope -- {"schema_version": "1.0",
+ * "thread": {..., "id": "<uuid>"}} -- so reading "id" off the outer object
+ * yields nothing while nothing fails. Two official SDKs shipped exactly that
+ * and handed back a null id from every successful create. This accepts the
+ * envelope and the flat shape both.
+ */
+EVENTIUM_API const char *eventium_chat_thread_id(const eventium_json_t *response);
+
+/**
+ * Open a chat stream. `thread_id` is REQUIRED; `workspace_id` and
+ * `last_event_id` may be NULL.
+ *
+ * `thread_id` became required in 0.1.6. A turn happens inside a thread, and
+ * without one the gateway answers 422 naming it -- so the one-argument form
+ * earlier documentation showed could not succeed. Create a thread first and
+ * read its id with eventium_chat_thread_id.
+ */
 EVENTIUM_API eventium_status eventium_chat_stream(
     eventium_client_t *c, const char *message, const char *thread_id,
     const char *workspace_id, const char *last_event_id,
+    eventium_stream_t **out, eventium_error_t **error);
+
+/**
+ * Open a chat stream with full control of the request body.
+ *
+ * `message` and `thread_id` are required; everything after them may be NULL.
+ *
+ *   mode               "auto" (the default), "write" or "rule". A DIFFERENT
+ *                      closed set from thread creation's "single"/"multi" --
+ *                      sending a thread mode here is a 422, so it is refused
+ *                      locally. Optional server-side; NULL sends "auto".
+ *   client_request_id  the turn's DURABLE EXECUTION IDENTITY, minted when
+ *                      NULL. RE-SEND THE SAME VALUE TO RESUME: the gateway
+ *                      uses it to tell a reconnect from a new turn, so a
+ *                      reconnect carrying an unknown value makes the server
+ *                      dispatch a SECOND execution instead of re-attaching --
+ *                      a silent duplicate run, not a visible error.
+ *   message_id         the UUID of message.id, minted when NULL. Required by
+ *                      the server and not surfaced at the top level of the
+ *                      published schema.
+ *   context_json       a JSON object; context.agent_id must be a UUID.
+ *   rule_json          a JSON object.
+ *   idempotency_key    see eventium_chat_thread_create_ex.
+ */
+EVENTIUM_API eventium_status eventium_chat_stream_ex(
+    eventium_client_t *c, const char *message, const char *thread_id,
+    const char *mode, const char *client_request_id, const char *message_id,
+    const char *workspace_id, const char *context_json, const char *rule_json,
+    const char *last_event_id, const char *idempotency_key,
     eventium_stream_t **out, eventium_error_t **error);
 
 /* --- mcp, skills, marketplace --- */
@@ -818,9 +883,18 @@ EVENTIUM_API eventium_status eventium_media_upload_init(
     eventium_client_t *c, const char *descriptor_json, const char *idempotency_key,
     eventium_json_t **out, eventium_error_t **error);
 
+/*
+ * Both selections are POST. Measured 2026-12-11: PUT answers 405 method not
+ * allowed, POST routes. Three of the eleven official SDKs sent PUT.
+ */
 EVENTIUM_API eventium_status eventium_workspace_select_agent(
     eventium_client_t *c, const char *workspace_id, const char *selection_json,
     eventium_json_t **out, eventium_error_t **error);
+
+/** As above, with a caller-supplied key. See eventium_chat_thread_create_ex. */
+EVENTIUM_API eventium_status eventium_workspace_select_agent_ex(
+    eventium_client_t *c, const char *workspace_id, const char *selection_json,
+    const char *idempotency_key, eventium_json_t **out, eventium_error_t **error);
 
 /**
  * Select which Atlas memory a workspace reads and writes.
@@ -830,6 +904,11 @@ EVENTIUM_API eventium_status eventium_workspace_select_agent(
 EVENTIUM_API eventium_status eventium_workspace_select_memory(
     eventium_client_t *c, const char *workspace_id, const char *selection_json,
     eventium_json_t **out, eventium_error_t **error);
+
+/** As above, with a caller-supplied key. See eventium_chat_thread_create_ex. */
+EVENTIUM_API eventium_status eventium_workspace_select_memory_ex(
+    eventium_client_t *c, const char *workspace_id, const char *selection_json,
+    const char *idempotency_key, eventium_json_t **out, eventium_error_t **error);
 
 #ifdef __cplusplus
 } /* extern "C" */

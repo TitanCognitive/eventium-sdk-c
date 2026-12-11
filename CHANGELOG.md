@@ -9,6 +9,149 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 Nothing yet.
 
+## [0.1.6] - 2026-12-11
+
+Contract version `2026-12-10.1`, embedded unchanged — this release does not
+re-pin the contract and does not regenerate `src/generated/contract.c`.
+
+### Fixed — a successful thread create returned no id, and nothing failed
+
+Read first, because it is the one a caller hits silently. `POST
+/api/chat/threads` answers with an **envelope**:
+
+```json
+{"schema_version": "1.0", "thread": {"...": "...", "id": "<uuid>"}}
+```
+
+The published contract declares **no schema** for that 201 — only the
+description `ThreadV1` — so the document cannot settle the shape, and reading
+`"id"` off the outer object looks entirely reasonable. It yields nothing. Two
+official SDKs did exactly that and handed back a null id from every successful
+create; nothing threw, so nothing reported it, and their fixtures returned the
+id flat so no test saw it either.
+
+This library hands back the whole decoded document, so it never had the defect
+— but it offered no correct way to read the id, and every example that tried
+would have hit the same wall. **New: `eventium_chat_thread_id`**, which accepts
+the envelope and the flat shape both. Use it instead of
+`eventium_json_get(response, "id")`.
+
+### Fixed — both chat operations were unusable, and the test suite certified them
+
+Measured against the deployed service, not reasoned about:
+
+```
+POST /api/chat/threads  no Idempotency-Key -> 422 VALIDATION_FAILED,
+                                             details.field = "Idempotency-Key"
+                        with the header    -> 201, thread created
+POST /api/chat/stream   {"message": "<str>"} -> 422 "message must be an object."
+```
+
+- **`Idempotency-Key` is now sent on every unsafe method**, not only on the
+  five operations the contract names. The contract understates the
+  requirement: the gateway's `IdempotencyService.claim` takes `required=True`
+  by default and is called from about fifty non-test sites, exactly one of
+  which opts out — so a client conforming perfectly to the published document
+  would still omit the header on roughly twenty-five enforced paths, and would
+  break again the day a twenty-sixth appeared. It is set in the transport
+  beside the credential, so one change covers every operation. Safe methods
+  (`GET`, `HEAD`, `OPTIONS`) get none.
+- **One key per logical call**, minted outside the retry loop and re-sent
+  across this library's own retries, so a retried write is deduplicated by the
+  gateway rather than applied twice.
+- **A minted key does NOT change retry eligibility**, which is the regression
+  this change came closest to introducing. `ev_should_retry_status` returns
+  true when a key is present; feeding it the *effective* key would have begun
+  auto-retrying POSTs on every path, including those where there is no
+  evidence of a claim to deduplicate against — a replay there is a genuine
+  duplicate write. Only a **caller-supplied** key makes an unsafe method
+  retryable, and the minted value is a separate argument so that wiring the
+  two together is not something a reader can do by accident. **The observable
+  retry behaviour of this library is unchanged by this release.**
+- **`eventium_chat_stream` now builds the body the operation requires**:
+  `schema_version`, `thread_id`, `client_request_id` (top level, not inside
+  `message`), `message` as an **object** whose `id` is a UUID, and `mode`.
+  `message.id` is required by the server and is not surfaced at the top level
+  of the published schema, so a reader of the contract alone would not know to
+  send it.
+
+### Changed — one behavioural change, in a call that could not work
+
+- **`thread_id` is REQUIRED on `eventium_chat_stream`.** It was optional, which
+  made the one-argument form printed in this library's own README construct a
+  request that cannot succeed. A missing `thread_id` is now
+  `EVENTIUM_ERR_INVALID_ARGUMENT` naming it, before a request is spent.
+- `mode` on a stream is validated against `auto`/`write`/`rule` — a
+  **different** closed set from thread creation's `single`/`multi`. Sending a
+  thread mode to a stream is a 422, so it is refused locally. It is optional
+  server-side and defaults to `auto`, so a supplied value is validated and one
+  is never demanded.
+
+### Added
+
+- `eventium_chat_stream_ex` — `mode`, `client_request_id`, `message_id`,
+  `context_json`, `rule_json` and a caller `Idempotency-Key`.
+- `eventium_chat_thread_create_ex`, `eventium_workspace_select_agent_ex`,
+  `eventium_workspace_select_memory_ex` — each taking a caller
+  `Idempotency-Key`. The existing functions delegate with `NULL`, so **no
+  signature changed**: `scripts/check-abi.sh` reads 110 declared == 110
+  exported, up from 105, with nothing removed.
+- **`CMakeLists.txt` now asserts at configure time that `project(VERSION)` and
+  `EVENTIUM_VERSION_STRING` agree**, and refuses when the macro cannot be read
+  at all.
+
+  This is the follow-up v0.1.5 named for itself. That release fixed
+  `EVENTIUM_VERSION_STRING` and added
+  `test_the_version_the_package_states_about_itself_is_consistent`, while
+  stating its own limit: the test "catches a *partial* bump, not 'nobody
+  bumped anything', because the git tag and this file are outside the
+  translation unit."
+
+  **The gap was wider than that sentence.** `project(VERSION)` is also outside
+  the translation unit, and it was left at `0.1.0` — so **published v0.1.5
+  builds `libeventium.so.0.1.0` while `eventium_version()` reports `0.1.5`**,
+  and the in-TU test cannot see it, because every value it compares is a
+  header macro. A configure-time check is the layer that can, which is why
+  this is a build change rather than another test. Verified against both
+  failure shapes: a deliberate mismatch, and the macro removed entirely.
+
+### Fixed — the test harness, which is why this shipped five times
+
+- **The mock gateway now refuses a non-conforming request exactly as
+  production does** (422, `VALIDATION_FAILED`, the field named in `details`).
+  It previously read a request, recorded it, and returned whatever the test had
+  queued — without looking at a method, a path or a header. A mock that does
+  not enforce the contract's required parameters certifies conformance it never
+  tested, which is worse than having no mock, because it produces evidence.
+- Two rules, because one is not enough. The required-header set is **derived
+  from the embedded contract by resolving `$ref`** — every parameter in that
+  document is a `$ref`, so reading `parameters` inline finds **zero** required
+  headers and reports a clean result, and that blindness is the mechanism by
+  which this shipped. Separately, every unsafe method must carry a key whatever
+  path it is on, which is the rule the contract cannot express.
+- `ev_mock_contract_requirement_count` is exposed so a test can assert the
+  derived set is **non-empty**. An empty set enforces nothing while still
+  reporting success — the same shape as the hand-maintained path count v0.1.5
+  replaced with a generated one.
+- `tests/test_conformance.c` asserts the wire: all five stream fields,
+  `message` as an object with a UUID `id`, the header present, a caller key
+  winning over the minted one, a `GET` carrying none, the thread mode refused,
+  both workspace selections sent as **POST** (production answers 405 to `PUT`,
+  and three of the eleven official SDKs sent `PUT`), and the refusal itself —
+  driven over a raw socket, because no request built through the client can be
+  missing the header any more, so the refusal branch would otherwise never
+  execute in any test.
+- **A hazard this fix introduced, found and tested rather than shipped:** a
+  caller who sets the header with `eventium_request_add_header` instead of
+  `eventium_request_set_idempotency_key` would have received it **twice**, and
+  the gateway reads the first — so their deliberate key would have been
+  silently overridden by a random one. Unreachable before the header became
+  unconditional.
+- Verified by re-introducing the defect: **11 checks fail with it and none
+  without.** With the guard disabled under the same injection, every
+  pre-existing test file returns to **0 failures** — thousands of green checks
+  on a request production answers 422 for, which is precisely what shipped.
+
 ## [0.1.5] - 2026-12-11
 
 ### Fixed

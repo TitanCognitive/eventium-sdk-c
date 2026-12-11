@@ -246,7 +246,9 @@ void ev_response_reset(ev_response *response);
  */
 eventium_status ev_transport_perform(eventium_client_t *client, const char *url,
                                      const eventium_request_t *request,
-                                     const char *accept, ev_response *out,
+                                     const char *accept,
+                                     const char *idempotency_key,
+                                     ev_response *out,
                                      eventium_error_t **error);
 
 /** Build the absolute URL for a request, including its query string. */
@@ -265,9 +267,29 @@ char *ev_build_url(const char *base_url, const eventium_request_t *request);
  * needs.
  */
 struct curl_slist;
+/*
+ * `idempotency_key` is the EFFECTIVE key for this exchange -- the caller's if
+ * they set one, otherwise the value minted once per logical call by the layer
+ * above. It is a parameter rather than a read of `request->idempotency_key`
+ * for one load-bearing reason: the retry predicates below take the request's
+ * own key, and only a CALLER-supplied key may make an unsafe method
+ * retryable. Passing a minted key into those would start auto-retrying POSTs
+ * on every path, where a replay is a genuine duplicate write rather than a
+ * deduplicated one. Keeping the two values in separate places is what makes
+ * that impossible to do by accident.
+ */
 struct curl_slist *ev_build_headers(const eventium_client_t *client,
                                     const eventium_request_t *request,
-                                    const char *accept, bool *out_of_memory);
+                                    const char *accept,
+                                    const char *idempotency_key,
+                                    bool *out_of_memory);
+
+/**
+ * Whether `method` is safe -- GET, HEAD or OPTIONS -- so that a replay cannot
+ * create a second effect. The one copy of that set, used both by the retry
+ * rule and by the transport's decision to send an `Idempotency-Key`.
+ */
+bool ev_method_is_safe(const char *method);
 
 /** Whether a failed exchange may be retried. The one copy of that rule. */
 bool ev_should_retry_status(const eventium_error_t *error, const char *method,
@@ -283,6 +305,7 @@ void ev_sleep_ms(long milliseconds);
 eventium_status ev_stream_open_internal(eventium_client_t *client, const char *path,
                                         const char *json_body,
                                         const char *last_event_id,
+                                        const char *idempotency_key,
                                         eventium_stream_t **out,
                                         eventium_error_t **error);
 

@@ -190,6 +190,7 @@ static int ev_stream_pump(eventium_stream_t *stream)
 eventium_status ev_stream_open_internal(eventium_client_t *client, const char *path,
                                         const char *json_body,
                                         const char *last_event_id,
+                                        const char *idempotency_key,
                                         eventium_stream_t **out,
                                         eventium_error_t **error)
 {
@@ -222,6 +223,10 @@ eventium_status ev_stream_open_internal(eventium_client_t *client, const char *p
         status = eventium_request_add_header(request, "Last-Event-ID", last_event_id,
                                              error);
     }
+    if (status == EVENTIUM_OK && idempotency_key && *idempotency_key) {
+        status = eventium_request_set_idempotency_key(request, idempotency_key,
+                                                      error);
+    }
     if (status != EVENTIUM_OK) {
         eventium_request_free(request);
         ev_stream_destroy(stream);
@@ -230,8 +235,43 @@ eventium_status ev_stream_open_internal(eventium_client_t *client, const char *p
 
     char *url = ev_build_url(client->config->base_url, request);
     bool out_of_memory = false;
+    /*
+     * A stream opens with POST, so it needs an Idempotency-Key exactly as any
+     * other write does -- POST /api/chat/stream is one of the five operations
+     * the contract names, and it answered 422 VALIDATION_FAILED without the
+     * header before 0.1.6.
+     *
+     * Minted here rather than inside ev_build_headers because this path has
+     * its own lifetime: a stream is opened once and never retried by this
+     * SDK, so there is no attempt loop to be stable across, but the key must
+     * still outlive the header list being built from it.
+     *
+     * A caller who wants the gateway to deduplicate a reconnect sets the key
+     * on the request; theirs wins. Note that re-attaching to a RUNNING turn is
+     * a different mechanism -- that is client_request_id in the body, and
+     * re-sending the same one is what makes a reconnect resume rather than
+     * dispatch a second execution.
+     */
+    /* As in client.c: a caller who set the header through
+     * eventium_request_add_header would otherwise receive it twice, and the
+     * gateway reads the first. Streams build their own request here, so only
+     * ev_stream_open_internal's own caller can have set one. */
+    bool header_already_set = false;
+    for (size_t i = 0; i < request->header_count; i++) {
+        if (ev_str_eq_ci(request->headers[i].name, "Idempotency-Key")) {
+            header_already_set = true;
+            break;
+        }
+    }
+    char *minted_key = NULL;
+    const char *effective_key = request->idempotency_key;
+    if (!(effective_key && *effective_key) && !header_already_set) {
+        minted_key = ev_uuid4();
+        effective_key = minted_key; /* NULL where no CSPRNG exists; see client.c */
+    }
     stream->headers = ev_build_headers(client, request, "application/x-ndjson",
-                                       &out_of_memory);
+                                       effective_key, &out_of_memory);
+    free(minted_key);
     stream->body = json_body ? ev_strdup(json_body) : NULL;
     stream->multi = curl_multi_init();
     stream->easy = curl_easy_init();
@@ -329,7 +369,10 @@ eventium_status eventium_stream_open(eventium_client_t *client, const char *path
                                      const char *json_body, const char *last_event_id,
                                      eventium_stream_t **out, eventium_error_t **error)
 {
-    return ev_stream_open_internal(client, path, json_body, last_event_id, out, error);
+    /* The public entry point takes no key; one is minted for this POST like
+     * any other write. A caller who needs their own uses the chat helper. */
+    return ev_stream_open_internal(client, path, json_body, last_event_id, NULL,
+                                   out, error);
 }
 
 /* ------------------------------------------------------------- iteration */

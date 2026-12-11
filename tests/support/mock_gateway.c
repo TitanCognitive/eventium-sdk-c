@@ -11,6 +11,12 @@
 
 #include "mock_gateway.h"
 
+/* internal.h for ev_contract_json: the required-parameter set is DERIVED from
+ * the pinned contract rather than hand-listed, so it cannot go stale. */
+#include "internal.h"
+
+#include <ctype.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +69,13 @@ struct ev_mock {
     size_t request_count;
     volatile int stopping;
     volatile int accept_failed;
+    /*
+     * On by default, because a mock that has to be opted INTO enforcement is a
+     * mock that will be left blind in whichever test forgets. A test turns it
+     * off only to exercise behaviour at a layer below conformance -- or to
+     * demonstrate what the old mock did, which is itself worth a test.
+     */
+    bool enforce_contract;
 #if defined(_WIN32)
     HANDLE thread;
     CRITICAL_SECTION lock;
@@ -377,6 +390,278 @@ static int ev_mock_read_request(ev_socket client, ev_mock_request *out)
     return 0;
 }
 
+/* ===================================================================== */
+/* Contract conformance: the guard that was missing                      */
+/* ===================================================================== */
+/*
+ * WHY THIS EXISTS, and it is the whole reason this mock was not worth what it
+ * appeared to be worth.
+ *
+ * Until 2026-12-11 this server read a request, recorded it, and wrote back
+ * whatever the test had queued -- without looking at the method, the path or a
+ * single header. So the offline suite was green across four releases while
+ * POST /api/chat/threads answered, against the real service:
+ *
+ *   422 VALIDATION_FAILED, details.field = "Idempotency-Key"
+ *
+ * A mock that does not enforce the contract's required parameters certifies
+ * conformance it never tested, and that is WORSE than having no mock, because
+ * it produces evidence. Eleven green suites said these two chat operations
+ * worked. None of them had ever sent a conforming request.
+ *
+ * TWO RULES, and the second is the one the contract cannot express.
+ *
+ *   1. Every header the contract marks `required` for an operation must be
+ *      present. DERIVED from the embedded document by resolving `$ref` --
+ *      every parameter in that contract is declared through a `$ref`, so code
+ *      that reads operation["parameters"] inline sees objects with no name, no
+ *      `in` and no `required`; it finds ZERO required headers and reports a
+ *      clean result. That blindness is the mechanism by which this shipped
+ *      four times, so resolving is not a nicety. Hand-listing the set would
+ *      re-enact the defect in test form: a hand-kept list goes stale the first
+ *      time the contract gains an operation, and goes stale silently.
+ *
+ *   2. Every UNSAFE method must carry an `Idempotency-Key`, whatever path it
+ *      is on. The contract declares the header required on five operations;
+ *      the server enforces it far more widely -- IdempotencyService.claim
+ *      defaults to required=True across about fifty non-test call sites, one
+ *      of which opts out. An SDK conforming perfectly to the contract would
+ *      still omit the header on roughly twenty-five enforced paths. Rule 1
+ *      cannot catch that, because the document does not say it.
+ *
+ * The refusal is copied from the live response, not invented: status 422,
+ * code VALIDATION_FAILED, the field named in details.
+ */
+
+#define EV_MOCK_MAX_REQUIRED 48
+#define EV_MOCK_NAME_MAX 64
+#define EV_MOCK_PATH_MAX 128
+#define EV_MOCK_REF_DEPTH 8
+
+typedef struct {
+    char method[12];
+    char path[EV_MOCK_PATH_MAX];
+    char header[EV_MOCK_NAME_MAX];
+} ev_mock_requirement;
+
+static ev_mock_requirement ev_mock_required[EV_MOCK_MAX_REQUIRED];
+static size_t ev_mock_required_count;
+static bool ev_mock_required_derived;
+
+/**
+ * Resolve a local JSON pointer such as "#/components/parameters/IdempotencyKey".
+ *
+ * Rewritten as a dotted path for eventium_json_path, which is adequate here
+ * because every key in this contract is an identifier. A key containing a dot
+ * would resolve wrongly -- it would not resolve at all, so the parameter would
+ * be skipped and the derived set would be too small. That failure is caught by
+ * the non-empty assertion in test_conformance rather than left to chance.
+ */
+static const eventium_json_t *ev_mock_resolve(const eventium_json_t *document,
+                                              const eventium_json_t *node,
+                                              int depth)
+{
+    while (node && depth <= EV_MOCK_REF_DEPTH) {
+        const char *ref = eventium_json_string(eventium_json_get(node, "$ref"), NULL);
+        if (!ref || ref[0] != '#' || ref[1] != '/') {
+            return node;
+        }
+        char dotted[256];
+        size_t out = 0;
+        for (size_t i = 2; ref[i] && out + 1 < sizeof(dotted); i++) {
+            dotted[out++] = (ref[i] == '/') ? '.' : ref[i];
+        }
+        dotted[out] = '\0';
+        node = eventium_json_path(document, dotted);
+        depth++;
+    }
+    return node;
+}
+
+static void ev_mock_add_requirement(const char *method, const char *path,
+                                    const char *header)
+{
+    if (ev_mock_required_count >= EV_MOCK_MAX_REQUIRED || !method || !path ||
+        !header) {
+        return;
+    }
+    ev_mock_requirement *slot = &ev_mock_required[ev_mock_required_count];
+    snprintf(slot->method, sizeof(slot->method), "%s", method);
+    snprintf(slot->path, sizeof(slot->path), "%s", path);
+    snprintf(slot->header, sizeof(slot->header), "%s", header);
+    for (char *c = slot->method; *c; c++) {
+        *c = (char)toupper((unsigned char)*c);
+    }
+    ev_mock_required_count++;
+}
+
+static bool ev_mock_is_http_method(const char *name)
+{
+    static const char *const methods[] = {"get",    "post",  "put",    "patch",
+                                          "delete", "head",  "options", NULL};
+    for (size_t i = 0; methods[i]; i++) {
+        if (strcmp(name, methods[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Collect every (method, path, required header) the contract declares. */
+static void ev_mock_derive_requirements(void)
+{
+    if (ev_mock_required_derived) {
+        return;
+    }
+    ev_mock_required_derived = true;
+
+    eventium_json_t *document = NULL;
+    if (eventium_json_parse(ev_contract_json, SIZE_MAX, &document, NULL) !=
+        EVENTIUM_OK) {
+        /* Left empty on purpose: rule 2 below still fires, and
+         * test_conformance asserts the derived set is NON-EMPTY, so a mock
+         * that silently went blind fails a test instead of passing quietly. */
+        return;
+    }
+    const eventium_json_t *paths = eventium_json_get(document, "paths");
+    for (size_t p = 0; p < eventium_json_object_size(paths); p++) {
+        const char *path = eventium_json_key_at(paths, p);
+        const eventium_json_t *item =
+            ev_mock_resolve(document, eventium_json_value_at(paths, p), 0);
+        if (eventium_json_type_of(item) != EVENTIUM_JSON_OBJECT) {
+            continue;
+        }
+        for (size_t o = 0; o < eventium_json_object_size(item); o++) {
+            const char *member = eventium_json_key_at(item, o);
+            if (!member || !ev_mock_is_http_method(member)) {
+                continue; /* "parameters", "summary" and friends. */
+            }
+            const eventium_json_t *operation =
+                ev_mock_resolve(document, eventium_json_value_at(item, o), 0);
+            /* Path-level parameters apply to every operation under it, so
+             * both lists are walked. Omitting the shared list would miss a
+             * requirement declared once for the whole path. */
+            const eventium_json_t *lists[2] = {
+                eventium_json_get(item, "parameters"),
+                eventium_json_get(operation, "parameters")};
+            for (size_t l = 0; l < 2; l++) {
+                const eventium_json_t *list = lists[l];
+                if (eventium_json_type_of(list) != EVENTIUM_JSON_ARRAY) {
+                    continue;
+                }
+                for (size_t i = 0; i < eventium_json_array_length(list); i++) {
+                    const eventium_json_t *parameter = ev_mock_resolve(
+                        document, eventium_json_at(list, i), 0);
+                    const char *where =
+                        eventium_json_string(eventium_json_get(parameter, "in"), "");
+                    const char *name =
+                        eventium_json_string(eventium_json_get(parameter, "name"), NULL);
+                    if (strcmp(where, "header") != 0 || !name) {
+                        continue;
+                    }
+                    if (!eventium_json_bool(eventium_json_get(parameter, "required"),
+                                            false)) {
+                        continue;
+                    }
+                    ev_mock_add_requirement(member, path, name);
+                }
+            }
+        }
+    }
+    eventium_json_free(document);
+}
+
+size_t ev_mock_contract_requirement_count(void)
+{
+    ev_mock_derive_requirements();
+    return ev_mock_required_count;
+}
+
+/** Whether a concrete request path matches a templated contract path. */
+static bool ev_mock_path_matches(const char *templated, const char *actual)
+{
+    while (*templated && *actual) {
+        if (*templated == '{') {
+            while (*templated && *templated != '}') {
+                templated++;
+            }
+            if (*templated == '}') {
+                templated++;
+            }
+            /* One segment, so the placeholder stops at the next '/'. */
+            while (*actual && *actual != '/') {
+                actual++;
+            }
+            continue;
+        }
+        if (*templated != *actual) {
+            return false;
+        }
+        templated++;
+        actual++;
+    }
+    return *templated == '\0' && *actual == '\0';
+}
+
+static bool ev_mock_method_is_safe(const char *method)
+{
+    return method && (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0 ||
+                      strcmp(method, "OPTIONS") == 0);
+}
+
+/**
+ * The header name this request is missing, or NULL when it conforms.
+ *
+ * Returned as a pointer into static storage, which is safe because one
+ * connection is served at a time by design.
+ */
+static const char *ev_mock_missing_required_header(const ev_mock_request *request)
+{
+    static char missing[EV_MOCK_NAME_MAX];
+    if (!request || !request->method || !request->target) {
+        return NULL;
+    }
+    ev_mock_derive_requirements();
+
+    /* The target carries the query string; requirements are declared on the
+     * path alone. */
+    char path[EV_MOCK_PATH_MAX];
+    size_t out = 0;
+    for (const char *c = request->target;
+         *c && *c != '?' && out + 1 < sizeof(path); c++) {
+        path[out++] = *c;
+    }
+    path[out] = '\0';
+
+    /* Rule 1: whatever the contract declares, for any method. */
+    for (size_t i = 0; i < ev_mock_required_count; i++) {
+        const ev_mock_requirement *rule = &ev_mock_required[i];
+        if (strcmp(rule->method, request->method) != 0 ||
+            !ev_mock_path_matches(rule->path, path)) {
+            continue;
+        }
+        char *value = ev_mock_header(request, rule->header);
+        bool absent = !value || !*value;
+        free(value);
+        if (absent) {
+            snprintf(missing, sizeof(missing), "%s", rule->header);
+            return missing;
+        }
+    }
+
+    /* Rule 2: every unsafe method, whatever path it is on. */
+    if (!ev_mock_method_is_safe(request->method)) {
+        char *value = ev_mock_header(request, "Idempotency-Key");
+        bool absent = !value || !*value;
+        free(value);
+        if (absent) {
+            snprintf(missing, sizeof(missing), "Idempotency-Key");
+            return missing;
+        }
+    }
+    return NULL;
+}
+
 static void ev_mock_serve_one(ev_mock_t *mock, ev_socket client)
 {
     ev_mock_request request;
@@ -392,7 +677,9 @@ static void ev_mock_serve_one(ev_mock_t *mock, ev_socket client)
     ev_mock_lock(mock);
     ev_mock_response fallback;
     const ev_mock_response *response = NULL;
+    const ev_mock_request *recorded = NULL;
     if (mock->request_count < EV_MOCK_MAX_REQUESTS) {
+        recorded = &mock->requests[mock->request_count];
         mock->requests[mock->request_count++] = request;
     } else {
         free(request.method);
@@ -400,6 +687,38 @@ static void ev_mock_serve_one(ev_mock_t *mock, ev_socket client)
         free(request.headers);
         free(request.body);
     }
+
+    /*
+     * Refuse a non-conforming request exactly as production does, BEFORE any
+     * scripted response is considered -- and without consuming one, because
+     * the real gateway consumes nothing either and a swallowed response would
+     * knock every later expectation in the test out of step, turning one clear
+     * failure into a confusing cascade.
+     *
+     * The request is still RECORDED above, so a test can assert both the
+     * refusal and the exact headers that earned it.
+     */
+    const char *missing = mock->enforce_contract
+                              ? ev_mock_missing_required_header(recorded)
+                              : NULL;
+    if (missing) {
+        static char refusal_type[] = "application/json";
+        static char refusal_body[512];
+        snprintf(refusal_body, sizeof(refusal_body),
+                 "{\"error\":{\"code\":\"VALIDATION_FAILED\",\"message\":\"%s is "
+                 "required.\",\"retryable\":false,\"details\":{\"field\":\"%s\"}}}",
+                 missing, missing);
+        memset(&fallback, 0, sizeof(fallback));
+        fallback.status = 422;
+        fallback.content_type = refusal_type;
+        fallback.pieces[0] = refusal_body;
+        fallback.piece_count = 1;
+        ev_mock_response refusal = fallback;
+        ev_mock_unlock(mock);
+        ev_mock_write_response(client, &refusal);
+        return;
+    }
+
     if (mock->served < mock->response_count) {
         response = &mock->responses[mock->served++];
     } else {
@@ -547,6 +866,91 @@ static const char *ev_mock_bind_address(void)
  * timeout with an empty request log, which reads exactly like a broken client.
  * Diagnosing that cost hours once; the check costs milliseconds.
  */
+int ev_mock_raw_exchange(const ev_mock_t *mock, const char *request_text,
+                         char *out, size_t out_len)
+{
+    /*
+     * Send bytes this SDK would never build, and return what comes back.
+     *
+     * This exists so the conformance guard can be TESTED rather than trusted.
+     * Every other test drives the mock through the SDK, which now always sends
+     * an Idempotency-Key -- so no test routed through the client can produce a
+     * request that is missing one, and the refusal path would never execute. A
+     * guard whose refusal branch is never reached is a guard nobody has seen
+     * fire, which is the same class of thing as the mock it replaced.
+     */
+    if (!mock || !request_text || !out || out_len == 0) {
+        return -1;
+    }
+    out[0] = '\0';
+
+    /* base_url is "http://<host>:<port>", written by ev_mock_start. */
+    const char *authority = strstr(mock->base_url, "://");
+    if (!authority) {
+        return -1;
+    }
+    authority += 3;
+    const char *colon = strrchr(authority, ':');
+    if (!colon) {
+        return -1;
+    }
+    char host[64];
+    size_t host_len = (size_t)(colon - authority);
+    if (host_len >= sizeof(host)) {
+        return -1;
+    }
+    memcpy(host, authority, host_len);
+    host[host_len] = '\0';
+    unsigned port = (unsigned)strtoul(colon + 1, NULL, 10);
+
+    ev_socket probe = socket(AF_INET, SOCK_STREAM, 0);
+    if (probe == EV_INVALID_SOCKET) {
+        return -1;
+    }
+#if defined(_WIN32)
+    DWORD timeout_ms = 5000;
+    (void)setsockopt(probe, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms,
+                     sizeof(timeout_ms));
+    (void)setsockopt(probe, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout_ms,
+                     sizeof(timeout_ms));
+#else
+    struct timeval timeout;
+    timeout.tv_sec = 5;
+    timeout.tv_usec = 0;
+    (void)setsockopt(probe, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)setsockopt(probe, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#endif
+    struct sockaddr_in target;
+    memset(&target, 0, sizeof(target));
+    target.sin_family = AF_INET;
+    target.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &target.sin_addr) != 1 ||
+        connect(probe, (struct sockaddr *)&target, sizeof(target)) != 0 ||
+        ev_mock_send_all(probe, request_text, strlen(request_text)) != 0) {
+        ev_close_socket(probe);
+        return -1;
+    }
+
+    size_t filled = 0;
+    for (;;) {
+        if (filled + 1 >= out_len) {
+            break;
+        }
+#if defined(_WIN32)
+        int got = recv(probe, out + filled, (int)(out_len - filled - 1), 0);
+#else
+        ssize_t got = recv(probe, out + filled, out_len - filled - 1, 0);
+#endif
+        if (got <= 0) {
+            break;
+        }
+        filled += (size_t)got;
+    }
+    out[filled] = '\0';
+    ev_close_socket(probe);
+    return filled > 0 ? 0 : -1;
+}
+
 static int ev_mock_self_check(const char *host, unsigned port)
 {
     ev_socket probe = socket(AF_INET, SOCK_STREAM, 0);
@@ -589,6 +993,12 @@ ev_mock_t *ev_mock_start(void)
     }
 #endif
     ev_mock_t *mock = (ev_mock_t *)calloc(1, sizeof(*mock));
+    if (mock) {
+        /* calloc zeroes it, so enforcement has to be switched ON explicitly --
+         * and the default must be ON, because the whole defect this guard
+         * exists for was a mock that checked nothing. */
+        mock->enforce_contract = true;
+    }
     if (!mock) {
         return NULL;
     }
@@ -784,6 +1194,15 @@ void ev_mock_push_truncated(ev_mock_t *mock, int status, const char *content_typ
 }
 
 /* -------------------------------------------------------------- inspection */
+
+void ev_mock_set_enforce_contract(ev_mock_t *mock, bool enforce)
+{
+    if (mock) {
+        ev_mock_lock(mock);
+        mock->enforce_contract = enforce;
+        ev_mock_unlock(mock);
+    }
+}
 
 size_t ev_mock_request_count(const ev_mock_t *mock)
 {

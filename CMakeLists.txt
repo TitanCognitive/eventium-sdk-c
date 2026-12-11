@@ -4,10 +4,43 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(eventium
-        VERSION 0.1.0
+        VERSION 0.1.6
         DESCRIPTION "Official Eventium C SDK"
         HOMEPAGE_URL "https://developer.eventium.ai/sdks/"
         LANGUAGES C)
+
+# The version lives in TWO places -- `project(... VERSION)` above and
+# EVENTIUM_VERSION_STRING in the public header -- and until 2026-12-11 nothing
+# held them together. They do not merely risk drifting: both sat at 0.1.0 while
+# the published artifact was at 0.1.5, so the library reported a version it was
+# not, in its own User-Agent, and no build or test noticed.
+#
+# Asserted at CONFIGURE time rather than in a test, because the test harnesses
+# compile the sources directly and never see PROJECT_VERSION -- a test could
+# not read it. A FATAL_ERROR here fails every build, including a consumer's.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/include/eventium/eventium.h"
+     EVENTIUM_HEADER_TEXT)
+string(REGEX MATCH "#define EVENTIUM_VERSION_STRING \"([0-9]+\\.[0-9]+\\.[0-9]+)\""
+       EVENTIUM_HEADER_VERSION_MATCH "${EVENTIUM_HEADER_TEXT}")
+# An empty match would compare "" against "" and pass, so the extraction is
+# checked before the comparison it feeds. A guard whose input went missing
+# reports a clean result, which is the failure this file is already about.
+if(NOT CMAKE_MATCH_1)
+    message(FATAL_ERROR
+        "Could not read EVENTIUM_VERSION_STRING out of include/eventium/eventium.h. "
+        "The version agreement check cannot run, and an unrunnable check must not "
+        "pass silently.")
+endif()
+if(NOT CMAKE_MATCH_1 STREQUAL PROJECT_VERSION)
+    message(FATAL_ERROR
+        "Version mismatch: project(VERSION ${PROJECT_VERSION}) but the public "
+        "header declares EVENTIUM_VERSION_STRING \"${CMAKE_MATCH_1}\". The header's "
+        "value is what the library reports and sends in its User-Agent, and the "
+        "project version is what names the shared object -- so a mismatch ships a "
+        "library that misreports itself. Update both, including "
+        "EVENTIUM_VERSION_MAJOR/MINOR/PATCH.")
+endif()
+unset(EVENTIUM_HEADER_TEXT)
 
 include(GNUInstallDirs)
 include(CMakeDependentOption)
