@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(eventium
-        VERSION 0.1.6
+        VERSION 0.1.7
         DESCRIPTION "Official Eventium C SDK"
         HOMEPAGE_URL "https://developer.eventium.ai/sdks/"
         LANGUAGES C)

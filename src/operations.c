@@ -56,6 +56,9 @@ const ev_path_entry ev_paths[] = {
     {"mediaUploadsInit", "/api/media/uploads/init"},
     {"workspaceAgentSelection", "/api/workspaces/{workspace_id}/agent-selection"},
     {"workspaceMemorySelection", "/api/workspaces/{workspace_id}/memory-selection"},
+    {"devAgentModels", "/api/dev/agent/models"},
+    {"devAgentTurn", "/api/dev/agent/turn"},
+    {"developerMcpTestCatalog", "/api/developer/mcp-test/catalog"},
 };
 
 const size_t ev_path_count = sizeof(ev_paths) / sizeof(ev_paths[0]);

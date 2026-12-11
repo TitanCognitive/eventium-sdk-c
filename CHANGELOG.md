@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 Nothing yet.
 
+## [0.1.7] - 2026-12-11
+
+Three operations the contract publishes had no named path in this SDK.
+
+### Added - `devAgentModels`, `devAgentTurn`, `developerMcpTestCatalog`
+
+The path table carried 27 of the 30 entries the other SDKs name. All three absent
+keys are published by the contract this library embeds (`2026-12-10.1`, 37 paths):
+
+```
+devAgentModels           GET   /api/dev/agent/models
+devAgentTurn             POST  /api/dev/agent/turn
+developerMcpTestCatalog  GET   /api/developer/mcp-test/catalog
+```
+
+Nothing became unreachable while they were missing -- a caller could pass the path
+string to `ev_fill_path` directly -- so this is completeness rather than a defect
+repair. Found by independent certification reading the DISTRIBUTED tag tarball.
+
+Verified in this repository's own test container: `ALL TESTS PASSED`, including
+`test_contract`, which asserts every table entry is present in the embedded contract
+and would therefore have failed had any of the three paths been absent or misspelled.
+`ev_path_count` is `sizeof`-derived, so no count needed updating.
+
+The table was also compared entry by entry against the **published PyPI `eventium`
+0.1.5 wheel**, mapping this SDK's camelCase names onto Python's snake_case: 30 vs 30,
+zero missing, zero extra, zero path-value disagreements.
+
+**This SDK has no cross-language parity test**, unlike swift, go and php. That is why
+the divergence persisted here with nothing reporting it: swift and go each HAD a test
+that detected it and skipped by default, which is a weak guard; C had no guard at all.
+Worth stating rather than leaving as an absence nobody wrote down.
+
+### A note on measuring this table from outside
+
+The embedded contract is a **hex byte array** in `src/generated/contract.c`, not string
+literals, so a text search for a path finds nothing and reports zero. That zero means
+"wrong instrument", not "absent" -- the array has to be decoded first. It decodes to
+73,014 bytes, version `2026-12-10.1`, 37 paths, all three of the above present.
+
 ## [0.1.6] - 2026-12-11
 
 Contract version `2026-12-10.1`, embedded unchanged — this release does not
